@@ -92,10 +92,14 @@ func runAgent(cmd *cobra.Command, args []string) error {
 
 	// Wait for MCP servers to be ready
 	if waitForMCP {
+		fmt.Println("INFO: Waiting for MCP servers to initialize (timeout:", mcpTimeout, ")")
 		slog.Info("Waiting for MCP servers to initialize", "timeout", mcpTimeout)
 		if err := waitForMCPReady(ctx, mcpTimeout); err != nil {
+			fmt.Println("WARN: MCP initialization issue:", err)
 			slog.Warn("MCP initialization issue", "error", err)
 			// Continue anyway - some MCP servers might be optional
+		} else {
+			fmt.Println("INFO: MCP initialization complete")
 		}
 	}
 
@@ -192,12 +196,19 @@ func waitForMCPReady(ctx context.Context, timeout time.Duration) error {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
+	checkCount := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-ticker.C:
+			checkCount++
 			states := mcp.GetStates()
+			
+			if checkCount == 1 || checkCount%10 == 0 {
+				fmt.Printf("DEBUG: MCP check #%d, states count: %d\n", checkCount, len(states))
+			}
+			
 			if len(states) == 0 {
 				if time.Now().After(deadline) {
 					return fmt.Errorf("no MCP servers configured")
@@ -210,14 +221,19 @@ func waitForMCPReady(ctx context.Context, timeout time.Duration) error {
 			var errors []string
 
 			for name, info := range states {
+				if checkCount == 1 {
+					fmt.Printf("DEBUG: MCP server '%s' state: %s\n", name, info.State.String())
+				}
 				switch info.State {
 				case mcp.StateConnected:
 					anyConnected = true
+					fmt.Printf("INFO: MCP server '%s' connected with %d tools\n", name, info.Counts.Tools)
 					slog.Info("MCP server connected", "name", name, "tools", info.Counts.Tools)
 				case mcp.StateStarting:
 					allReady = false
 				case mcp.StateError:
 					errors = append(errors, fmt.Sprintf("%s: %v", name, info.Error))
+					fmt.Printf("ERROR: MCP server '%s' error: %v\n", name, info.Error)
 				case mcp.StateDisabled:
 					// Disabled servers don't count
 				}
