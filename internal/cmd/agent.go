@@ -113,8 +113,19 @@ func runAgent(cmd *cobra.Command, args []string) error {
 		}
 	}
 	slog.Info("MCP initialization complete", "toolCount", toolCount)
+	fmt.Println("INFO: MCP tool count:", toolCount)
 	if toolCount > 0 {
 		slog.Debug("Available MCP tools", "tools", strings.Join(toolNames, ", "))
+		
+		// IMPORTANT: Reinitialize the agent AFTER MCP tools are discovered
+		// The initial agent was created before MCP initialization completed
+		fmt.Println("INFO: Reinitializing agent with MCP tools...")
+		if err := app.InitCoderAgent(ctx); err != nil {
+			fmt.Println("WARN: Failed to reinitialize agent with MCP tools:", err)
+			slog.Warn("Failed to reinitialize agent with MCP tools", "error", err)
+		} else {
+			fmt.Println("INFO: Agent reinitialized with MCP tools")
+		}
 	}
 
 	// If a single task was provided, run it and exit
