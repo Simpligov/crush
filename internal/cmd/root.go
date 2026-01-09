@@ -40,6 +40,7 @@ func init() {
 
 	rootCmd.AddCommand(
 		runCmd,
+		agentCmd,
 		dirsCmd,
 		projectsCmd,
 		updateProvidersCmd,
