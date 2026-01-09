@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/charmbracelet/crush/internal/agent/tools/mcp"
+	"github.com/charmbracelet/crush/internal/app"
 	"github.com/charmbracelet/crush/internal/event"
+	agentsignalr "github.com/charmbracelet/crush/internal/signalr"
 	"github.com/spf13/cobra"
 )
 
@@ -58,23 +60,27 @@ crush agent --task "List all files in the current directory"
 func init() {
 	agentCmd.Flags().String("signalr-url", "", "SignalR hub URL for receiving tasks")
 	agentCmd.Flags().String("agent-id", "", "Agent ID for SignalR subscription")
+	agentCmd.Flags().String("agent-role", "developer", "Agent role in the pool (developer, architect, analyst, sid)")
 	agentCmd.Flags().Duration("mcp-timeout", 30*time.Second, "Timeout waiting for MCP servers to connect")
 	agentCmd.Flags().String("task", "", "Single task to execute (for testing, bypasses SignalR)")
 	agentCmd.Flags().Bool("wait-for-mcp", true, "Wait for all MCP servers to connect before accepting tasks")
+	agentCmd.Flags().Bool("pool", false, "Run in pool mode - wait for tasks via SignalR (no single task)")
 }
 
 func runAgent(cmd *cobra.Command, args []string) error {
 	signalrURL, _ := cmd.Flags().GetString("signalr-url")
 	agentID, _ := cmd.Flags().GetString("agent-id")
+	agentRole, _ := cmd.Flags().GetString("agent-role")
 	mcpTimeout, _ := cmd.Flags().GetDuration("mcp-timeout")
 	singleTask, _ := cmd.Flags().GetString("task")
 	waitForMCP, _ := cmd.Flags().GetBool("wait-for-mcp")
+	poolMode, _ := cmd.Flags().GetBool("pool")
 
 	// Cancel on SIGINT or SIGTERM
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, os.Kill)
 	defer cancel()
 
-	slog.Info("Starting Crush agent", "agentId", agentID, "signalrUrl", signalrURL)
+	slog.Info("Starting Crush agent", "agentId", agentID, "role", agentRole, "signalrUrl", signalrURL, "poolMode", poolMode)
 
 	// Set up the application
 	app, err := setupApp(cmd)
@@ -134,6 +140,18 @@ func runAgent(cmd *cobra.Command, args []string) error {
 		return app.RunNonInteractive(ctx, os.Stdout, singleTask, false)
 	}
 
+	// Pool mode: connect to SignalR and wait for tasks
+	if poolMode {
+		if signalrURL == "" {
+			return fmt.Errorf("--signalr-url is required for pool mode")
+		}
+		if agentID == "" {
+			return fmt.Errorf("--agent-id is required for pool mode")
+		}
+		
+		return runPoolMode(ctx, app, signalrURL, agentID, agentRole)
+	}
+
 	// If no SignalR URL, run in stdin mode
 	if signalrURL == "" {
 		slog.Info("No SignalR URL provided, reading task from stdin")
@@ -147,18 +165,17 @@ func runAgent(cmd *cobra.Command, args []string) error {
 		return app.RunNonInteractive(ctx, os.Stdout, string(task), false)
 	}
 
-	// TODO: Implement SignalR connection
-	// For now, use a simple HTTP polling approach as a fallback
-	slog.Info("Connecting to task delivery endpoint", "url", signalrURL, "agentId", agentID)
+	// Legacy mode: use HTTP polling for backwards compatibility
+	slog.Info("Connecting to task delivery endpoint (legacy polling mode)", "url", signalrURL, "agentId", agentID)
 
-	// Main agent loop
+	// Main agent loop with HTTP polling
 	for {
 		select {
 		case <-ctx.Done():
 			slog.Info("Agent shutdown requested")
 			return nil
 		default:
-			// Poll for tasks (temporary until SignalR is implemented)
+			// Poll for tasks
 			task, err := pollForTask(ctx, signalrURL, agentID)
 			if err != nil {
 				slog.Debug("No task available", "error", err)
@@ -197,6 +214,93 @@ func runAgent(cmd *cobra.Command, args []string) error {
 					})
 				}
 			}
+		}
+	}
+}
+
+// runPoolMode runs the agent in pool mode with SignalR connection
+func runPoolMode(ctx context.Context, app *app.App, signalrURL, agentID, agentRole string) error {
+	slog.Info("Starting pool mode", "signalrUrl", signalrURL, "agentId", agentID, "role", agentRole)
+	fmt.Println("INFO: Starting pool mode with SignalR connection...")
+	
+	// Create SignalR client
+	client := agentsignalr.NewClient(agentID, agentRole, signalrURL)
+	defer client.Close()
+	
+	// Connect to SignalR
+	if err := client.Connect(ctx); err != nil {
+		return fmt.Errorf("failed to connect to SignalR: %w", err)
+	}
+	
+	fmt.Println("INFO: Connected to SignalR, waiting for tasks...")
+	slog.Info("Pool mode ready, waiting for tasks", "agentId", agentID, "role", agentRole)
+	
+	// Send initial idle status
+	client.SendStatus(agentsignalr.StatusUpdate{
+		AgentID: agentID,
+		Status:  "idle",
+		Message: "Ready for tasks",
+	})
+	
+	// Main task processing loop
+	for {
+		select {
+		case <-ctx.Done():
+			slog.Info("Agent shutdown requested")
+			client.SendStatus(agentsignalr.StatusUpdate{
+				AgentID: agentID,
+				Status:  "stopped",
+				Message: "Agent shutdown",
+			})
+			return nil
+			
+		case task, ok := <-client.Tasks():
+			if !ok {
+				slog.Info("Task channel closed, exiting")
+				return nil
+			}
+			
+			slog.Info("Processing task from pool", "taskId", task.TaskID, "issueKey", task.IssueKey)
+			fmt.Printf("INFO: Processing task %s...\n", task.TaskID)
+			
+			// Send working status
+			client.SendStatus(agentsignalr.StatusUpdate{
+				AgentID: agentID,
+				TaskID:  task.TaskID,
+				Status:  "working",
+				Message: "Processing task",
+			})
+			
+			// Execute the task
+			err := app.RunNonInteractive(ctx, os.Stdout, task.Prompt, false)
+			
+			if err != nil {
+				slog.Error("Task failed", "taskId", task.TaskID, "error", err)
+				fmt.Printf("ERROR: Task %s failed: %v\n", task.TaskID, err)
+				client.SendStatus(agentsignalr.StatusUpdate{
+					AgentID:  agentID,
+					TaskID:   task.TaskID,
+					Status:   "error",
+					Message:  err.Error(),
+					Progress: 0,
+				})
+			} else {
+				slog.Info("Task completed successfully", "taskId", task.TaskID)
+				fmt.Printf("INFO: Task %s completed successfully\n", task.TaskID)
+				client.SendStatus(agentsignalr.StatusUpdate{
+					AgentID:  agentID,
+					TaskID:   task.TaskID,
+					Status:   "completed",
+					Progress: 100,
+				})
+			}
+			
+			// Return to idle status
+			client.SendStatus(agentsignalr.StatusUpdate{
+				AgentID: agentID,
+				Status:  "idle",
+				Message: "Ready for tasks",
+			})
 		}
 	}
 }
